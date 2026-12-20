@@ -1,5 +1,7 @@
 # mfg-agent-platform
 
+[![tests](https://github.com/bryanxiang82/mfg-agent-platform/actions/workflows/tests.yml/badge.svg)](https://github.com/bryanxiang82/mfg-agent-platform/actions/workflows/tests.yml)
+
 面向制造业的智能体平台：平台层提供共用的运行、治理和接入能力，业务智能体（设备维修、工艺知识问答、代码开发助手等）在其上通过配置发布。
 
 设计原则与选型依据见 [docs/adr/0001-agent-framework.md](docs/adr/0001-agent-framework.md)，架构与职责边界见 [docs/architecture.md](docs/architecture.md)。
