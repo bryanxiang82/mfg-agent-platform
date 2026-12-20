@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from typing import Literal
 
+from mfg_agent_platform.rag import KnowledgeBase, make_search_tool
 from mfg_agent_platform.spec import AgentSpec
 from mfg_agent_platform.tools import ToolDef, make_tool
 
@@ -57,11 +58,20 @@ def build_tools(eam: FakeEAM) -> list[ToolDef]:
     ]
 
 
-def build_spec(eam: FakeEAM | None = None) -> AgentSpec:
+MANUAL_RULE = "\n- 用户询问故障原因或处理方法时，先用 search_manuals 检索维修手册，按手册给出排查步骤并标注出处。"
+
+
+def build_spec(eam: FakeEAM | None = None, kb: KnowledgeBase | None = None) -> AgentSpec:
+    tools = build_tools(eam or FakeEAM())
+    prompt = SYSTEM_PROMPT
+    if kb is not None:
+        tools.append(make_search_tool(kb, name="search_manuals",
+                                      description="检索设备维修手册、保养周期表和安全规程"))
+        prompt += MANUAL_RULE
     return AgentSpec(
         name="maintenance-assistant",
-        description="查询设备状态，发起设备报修",
-        system_prompt=SYSTEM_PROMPT,
-        tools=build_tools(eam or FakeEAM()),
+        description="查询设备状态和维修手册，发起设备报修",
+        system_prompt=prompt,
+        tools=tools,
         data_class="confidential",
     )

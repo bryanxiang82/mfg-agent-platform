@@ -43,3 +43,13 @@ def test_eam_deduplicates_by_idempotency_key():
 
 def test_spec_is_pinned_to_local_models():
     assert build_spec().data_class == "confidential"
+
+
+def test_manual_search_is_added_with_a_knowledge_base(tmp_path):
+    from mfg_agent_platform.rag import KnowledgeBase
+    from test_rag import HashEmbedder
+
+    spec = build_spec(kb=KnowledgeBase(str(tmp_path / "kb.db"), HashEmbedder()))
+    assert [t.name for t in spec.tools][-1] == "search_manuals"
+    assert "search_manuals" in spec.system_prompt
+    assert "search_manuals" not in build_spec().system_prompt

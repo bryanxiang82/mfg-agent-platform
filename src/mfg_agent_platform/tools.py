@@ -10,6 +10,9 @@ is stable for one tool call. Passing it to the business system (as an
 Idempotency-Key header, a unique request number, ...) lets that system drop
 duplicates, which is the only way to make a write safe to retry after a crash.
 The parameter is filled in by the runtime and hidden from the model.
+
+Likewise, a tool that declares a `principal` parameter receives the
+identity.Principal the conversation runs on behalf of, for access checks.
 """
 
 from __future__ import annotations
@@ -22,6 +25,8 @@ from typing import Any, Callable, Literal
 from pydantic import BaseModel, Field, ValidationError, create_model
 
 IDEMPOTENCY_PARAM = "idempotency_key"
+PRINCIPAL_PARAM = "principal"
+INJECTED_PARAMS = frozenset({IDEMPOTENCY_PARAM, PRINCIPAL_PARAM})
 
 
 @dataclass
@@ -45,6 +50,10 @@ class ToolDef:
     @property
     def accepts_idempotency_key(self) -> bool:
         return IDEMPOTENCY_PARAM in inspect.signature(self.func).parameters
+
+    @property
+    def accepts_principal(self) -> bool:
+        return PRINCIPAL_PARAM in inspect.signature(self.func).parameters
 
     @property
     def retryable(self) -> bool:
@@ -86,7 +95,7 @@ def make_tool(
     descriptions = param_descriptions or {}
     fields: dict[str, Any] = {}
     for pname, p in inspect.signature(func).parameters.items():
-        if pname == IDEMPOTENCY_PARAM:
+        if pname in INJECTED_PARAMS:
             continue
         annotation = p.annotation if p.annotation is not inspect.Parameter.empty else str
         default = ... if p.default is inspect.Parameter.empty else p.default

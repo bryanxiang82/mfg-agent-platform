@@ -30,10 +30,18 @@ from langgraph.graph.message import add_messages
 from langgraph.types import Command, interrupt
 from pydantic import ValidationError
 
+from .identity import Principal, as_principal
 from .ledger import Ledger, execution_key
 from .models import ModelGateway
 from .spec import AgentSpec
-from .tools import IDEMPOTENCY_PARAM, ToolDef, ToolRegistry, error_result, format_validation_error
+from .tools import (
+    IDEMPOTENCY_PARAM,
+    PRINCIPAL_PARAM,
+    ToolDef,
+    ToolRegistry,
+    error_result,
+    format_validation_error,
+)
 
 REJECTED_RESULT = error_result("rejected: the user did not approve this action; do not retry it")
 CANCELLED_RESULT = error_result("cancelled: the user sent a new message instead of approving")
@@ -49,9 +57,10 @@ class ToolTimeout(Exception):
 
 class AgentState(TypedDict):
     messages: Annotated[list[AnyMessage], add_messages]
-    # tool_call_id -> {"approved": bool, "by": actor}, for the latest assistant message
+    # tool_call_id -> {"approved": bool, "by": user id}, for the latest assistant message
     decisions: dict[str, dict[str, Any]]
-    actor: str
+    # Principal.to_dict() of the user who sent the latest message
+    principal: dict[str, Any]
 
 
 def _rounds_since_user(messages: list[AnyMessage]) -> int:
@@ -125,6 +134,7 @@ class AgentRuntime:
     def _tools_node(self, state: AgentState, config: RunnableConfig) -> dict:
         write = get_stream_writer()
         thread_id = config["configurable"]["thread_id"]
+        principal = Principal.from_dict(state["principal"])
         results = []
         for call in state["messages"][-1].tool_calls:
             decision = state["decisions"].get(call["id"])
@@ -132,8 +142,8 @@ class AgentRuntime:
                 results.append(ToolMessage(REJECTED_RESULT, tool_call_id=call["id"], name=call["name"]))
                 continue
             write({"type": "tool", "name": call["name"], "args": call["args"]})
-            actor = decision["by"] if decision else state["actor"]
-            result = self._execute(call, thread_id, actor)
+            actor = decision["by"] if decision else principal.user_id
+            result = self._execute(call, thread_id, actor, principal)
             results.append(ToolMessage(result, tool_call_id=call["id"], name=call["name"]))
         return {"messages": results}
 
@@ -142,7 +152,7 @@ class AgentRuntime:
 
     # ---- tool execution ---------------------------------------------------
 
-    def _execute(self, call: dict, thread_id: str, actor: str) -> str:
+    def _execute(self, call: dict, thread_id: str, actor: str, principal: Principal | None = None) -> str:
         tool_def = self.tools.get(call["name"])
         if tool_def is None:
             return error_result(f"unknown tool: {call['name']}")
@@ -150,11 +160,17 @@ class AgentRuntime:
             args = tool_def.validate(call["args"])
         except ValidationError as exc:
             return format_validation_error(exc)
+        principal = principal or Principal(actor)
         if tool_def.side_effect == "read":
-            return self._call_with_retries(tool_def, args)
-        return self._execute_write(tool_def, args, call["id"], thread_id, actor)
+            return self._call_with_retries(tool_def, self._with_principal(tool_def, args, principal))
+        return self._execute_write(tool_def, args, call["id"], thread_id, actor, principal)
 
-    def _execute_write(self, tool_def: ToolDef, args: dict, call_id: str, thread_id: str, actor: str) -> str:
+    @staticmethod
+    def _with_principal(tool_def: ToolDef, args: dict, principal: Principal) -> dict:
+        return {**args, PRINCIPAL_PARAM: principal} if tool_def.accepts_principal else args
+
+    def _execute_write(self, tool_def: ToolDef, args: dict, call_id: str, thread_id: str, actor: str,
+                       principal: Principal) -> str:
         key = execution_key(thread_id, call_id)
         previous = self.ledger.get(key)
         if previous and previous.status in ("succeeded", "failed", "unknown"):
@@ -173,7 +189,8 @@ class AgentRuntime:
             args = {**args, IDEMPOTENCY_PARAM: key}
         self.ledger.start(key, thread_id, call_id, tool_def.name, args, actor)
         try:
-            result = self._call_with_retries(tool_def, args, raise_errors=True)
+            result = self._call_with_retries(tool_def, self._with_principal(tool_def, args, principal),
+                                             raise_errors=True)
         except ToolTimeout:
             # A timed-out call may still complete in the background.
             result = error_result(
@@ -218,13 +235,15 @@ class AgentRuntime:
 
     # ---- public API -------------------------------------------------------
 
-    def run(self, thread_id: str, message: str, actor: str) -> Iterator[dict]:
+    def run(self, thread_id: str, message: str, actor: Principal | str) -> Iterator[dict]:
         """Send a user message; yields token, tool, approval_required and done events."""
+        principal = as_principal(actor)
         self._cancel_pending(thread_id)
-        self.ledger.audit(thread_id, actor, "message", chars=len(message))
-        return self._stream(thread_id, {"messages": [HumanMessage(message)], "actor": actor})
+        self.ledger.audit(thread_id, principal.user_id, "message", chars=len(message))
+        return self._stream(thread_id, {"messages": [HumanMessage(message)], "principal": principal.to_dict()})
 
-    def resume(self, thread_id: str, approval_id: str, approved: bool, actor: str) -> Iterator[dict]:
+    def resume(self, thread_id: str, approval_id: str, approved: bool, actor: Principal | str) -> Iterator[dict]:
+        actor = as_principal(actor).user_id
         pending = self.pending(thread_id)
         if pending is None:
             raise ApprovalError("no tool call is waiting for approval")

@@ -1,4 +1,4 @@
-"""Durable stores for the runtime: the LangGraph checkpointer and the ledger."""
+"""Builds the runtime and knowledge bases from settings."""
 
 from __future__ import annotations
 
@@ -10,6 +10,7 @@ from langgraph.checkpoint.sqlite import SqliteSaver
 from .config import Settings, get_settings
 from .ledger import Ledger
 from .models import ModelGateway
+from .rag import HttpReranker, KnowledgeBase, OpenAICompatibleEmbedder
 from .runtime import AgentRuntime
 from .spec import AgentSpec
 
@@ -17,6 +18,16 @@ from .spec import AgentSpec
 def sqlite_checkpointer(path: str) -> SqliteSaver:
     os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
     return SqliteSaver(sqlite3.connect(path, check_same_thread=False))
+
+
+def build_knowledge_base(name: str, settings: Settings | None = None) -> KnowledgeBase:
+    settings = settings or get_settings()
+    reranker = None
+    if settings.reranker:
+        r = settings.reranker
+        reranker = HttpReranker(r.base_url, r.model, r.api_key)
+    return KnowledgeBase(settings.knowledge_db(name), OpenAICompatibleEmbedder(settings.embeddings),
+                         reranker=reranker)
 
 
 def build_runtime(spec: AgentSpec, settings: Settings | None = None) -> AgentRuntime:

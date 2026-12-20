@@ -1,0 +1,7 @@
+{
+  "default_groups": [],
+  "rules": [
+    {"pattern": "process/*", "groups": ["engineering", "quality"]},
+    {"pattern": "quality/*", "groups": ["quality"]}
+  ]
+}

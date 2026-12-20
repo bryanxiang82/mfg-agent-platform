@@ -29,6 +29,27 @@ class ModelProfile(BaseModel):
     max_retries: int = 2
 
 
+class EmbeddingProfile(BaseModel):
+    """An OpenAI-compatible /v1/embeddings endpoint."""
+
+    base_url: str = "http://127.0.0.1:11434/v1"
+    model: str = "bge-m3"
+    api_key: str = "not-needed"
+    # Task prefixes some models are trained with, e.g. "search_query: " for nomic-embed-text.
+    query_prefix: str = ""
+    document_prefix: str = ""
+    batch_size: int = 32
+    timeout_s: float = 60.0
+
+
+class RerankerProfile(BaseModel):
+    """A Cohere-style /rerank endpoint, e.g. bge-reranker-v2-m3 on vLLM."""
+
+    base_url: str
+    model: str
+    api_key: str = ""
+
+
 def _default_models() -> dict[str, ModelProfile]:
     return {"local": ModelProfile(base_url="http://127.0.0.1:11434/v1", model="qwen3:8b")}
 
@@ -38,6 +59,8 @@ class Settings(BaseSettings):
 
     models: dict[str, ModelProfile] = _default_models()
     default_model: str = "local"
+    embeddings: EmbeddingProfile = EmbeddingProfile()
+    reranker: RerankerProfile | None = None
     data_dir: str = "data"
 
     @property
@@ -47,6 +70,9 @@ class Settings(BaseSettings):
     @property
     def ledger_db(self) -> str:
         return os.path.join(self.data_dir, "ledger.db")
+
+    def knowledge_db(self, name: str) -> str:
+        return os.path.join(self.data_dir, f"kb-{name}.db")
 
 
 @lru_cache

@@ -11,6 +11,12 @@ dependencies = [
     "langgraph-checkpoint-sqlite>=3.2.0",
     "pydantic>=2.13",
     "pydantic-settings>=2.14",
+    "httpx>=0.28",
+    "numpy>=2.1",
+    "openai>=1.60",
+    "openpyxl>=3.1",
+    "pypdf>=5.0",
+    "python-docx>=1.1",
 ]
 
 [project.optional-dependencies]

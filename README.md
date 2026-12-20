@@ -13,23 +13,58 @@
 - **写操作至多执行一次**：写操作记入执行台账，崩溃或重放时不会重复写入业务系统；幂等工具收到稳定的幂等键，交给业务系统去重；结果不确定时标记为 `unknown`，交人工核对。
 - **工具规范**：从 Python 类型自动生成参数结构并校验参数；按工具配置超时和重试次数，只有只读工具和幂等写工具会重试。
 - **模型网关**：所有模型都走 OpenAI 兼容协议（Ollama、vLLM、LiteLLM 或云端 API）；密级为 `confidential` 的智能体只能使用本地模型。
-- **示例智能体**：设备维修助手（`apps/maintenance`），可以查询设备状态并发起需审批的报修。
+- **调用人身份**：每次对话都带上用户及其所属组（部门、角色）。运行层把身份注入需要它的工具，模型看不到也改不了。
+- **RAG 组件**（`mfg_agent_platform.rag`）：
+  - **解析与切分**：支持 Markdown、Word、PDF、Excel、CSV；按章节切分；大表格按行拆分并重复表头，Excel/CSV 每行一个片段。
+  - **检索**：向量检索与 BM25 混合，BM25 使用中文二元切分，并对设备编号、零件号做专门处理；重排序可选。
+  - **权限**：按部门/组做访问控制，在排序之前过滤，受限内容不会进入模型上下文。
+  - **增量索引和引用溯源。**
+- **示例智能体**：
+  - **设备维修助手**（`apps/maintenance`）：查维修手册和设备状态，发起需审批的报修。
+  - **企业知识助手**（`apps/knowledge`）：带出处的知识问答，每个人能查到的内容取决于其权限。
 
 ## 快速开始
 
-需要 Python 3.13，本地运行 Ollama 并已拉取 `qwen3:8b`。
+需要 Python 3.13，本地运行 Ollama 并已拉取 `qwen3:8b` 和 `bge-m3`。
 
 ```bash
+ollama pull qwen3:8b
+ollama pull bge-m3
+
 python -m venv .venv
 .venv\Scripts\activate
 pip install -e ".[dev]"
 
 python -m pytest -q                       # 单元测试，不需要模型
 python -m scripts.smoke_maintenance       # 在真实模型上跑一次报修流程
+python -m scripts.smoke_knowledge         # 知识问答：引用、权限、拒答
+python -m evals.run_retrieval_evals       # 检索评测（加 --llm-rerank 评测聊天模型重排序）
 python -m apps.maintenance --user zhang   # 交互式对话
+python -m apps.knowledge --user wang --groups quality
 ```
 
-在 `qwen3:8b` 上的冒烟测试结果：智能体依次查询设备状态和未关闭的报修单，以紧急优先级发起报修并等待审批；审批后只创建了一张报修单，耗时约 30 秒。
+`kb/` 是按真实企业文档结构编写的**合成示例语料**，包括设备维修手册、保养周期表、热处理工艺参数表、焊接工艺规程、8D 质量报告、挂牌上锁安全规程和差旅报销制度。权限设置为：工艺文件仅工程部和质量部可见，8D 报告仅质量部可见。
+
+## 评测结果
+
+检索评测（`evals/retrieval_cases.json`）包含 24 个问答用例和 4 个越权用例。问答用例混合了报警代码、零件号这类精确查询，“主轴发烫”对应“主轴过热”这类口语化改写，以及只存在于表格某一行里的参数。下表的嵌入模型为 `bge-m3`：
+
+| 模式 | hit@1 | hit@5 | MRR | 每次查询 | 越权泄露 |
+|---|---|---|---|---|---|
+| 向量 | 0.92 | 0.96 | 0.94 | 0.13 s | 0 |
+| BM25 | 0.75 | 1.00 | 0.86 | <0.01 s | 0 |
+| **混合（默认）** | 0.88 | **1.00** | 0.93 | 0.13 s | 0 |
+| 混合 + 聊天模型重排序 | 0.96 | 1.00 | 0.98 | 10.3 s | 0 |
+
+- **嵌入模型选错，向量检索反而有害**：换成主要针对英文的 `nomic-embed-text` 后，向量检索的 hit@1 只有 0.38，混合检索也被拖到 0.42。
+- **默认选混合检索**：纯向量检索会漏掉带编号的问题（例如 8D 报告编号），关键词检索能补上。
+- **聊天模型重排序提升了排序，但太慢**：生产环境应部署专用的交叉编码器（如 `bge-reranker-v2-m3`），通过 `MAP_RERANKER` 接入。
+
+端到端冒烟测试（`qwen3:8b`）：
+
+- **知识助手 4/4 通过**：质量部用户得到了带出处的 8D 根因；生产部用户问同一个问题时，回答中没有出现报告内容；知识库中没有的问题，回答为“没有找到”。
+- **已知问题**：模型在说“没有找到”之后，偶尔仍会补充通用建议，下一步会在回答忠实度评测中覆盖。
+- **报修流程**：智能体依次查询设备状态和未关闭的报修单，以紧急优先级发起报修并等待审批；审批后只创建了一张报修单，耗时 20–30 秒。
 
 ## 配置
 
@@ -37,11 +72,14 @@ python -m apps.maintenance --user zhang   # 交互式对话
 |---|---|
 | `MAP_MODELS` | 模型档位（JSON），例如 `{"local": {"base_url": "http://vllm:8000/v1", "model": "Qwen3-32B"}}`；云端档位需设置 `"location": "cloud"` |
 | `MAP_DEFAULT_MODEL` | 默认档位（默认 `local`，指向 `http://127.0.0.1:11434/v1` 上的 `qwen3:8b`） |
-| `MAP_DATA_DIR` | 检查点和台账的存放目录（默认 `data/`） |
+| `MAP_EMBEDDINGS` | 嵌入模型（JSON），默认 `{"base_url": "http://127.0.0.1:11434/v1", "model": "bge-m3"}`；可设置 `query_prefix` 和 `document_prefix` |
+| `MAP_RERANKER` | 重排序模型（JSON，Cohere 格式的 `/rerank` 接口），例如 `{"base_url": "http://vllm:8000/v1", "model": "bge-reranker-v2-m3"}` |
+| `MAP_DATA_DIR` | 检查点、台账和知识库的存放目录（默认 `data/`） |
 
 ## 开发一个智能体
 
 ```python
+from mfg_agent_platform.identity import Principal
 from mfg_agent_platform.spec import AgentSpec
 from mfg_agent_platform.tools import make_tool
 from mfg_agent_platform.stores import build_runtime
@@ -59,8 +97,20 @@ spec = AgentSpec(
     data_class="confidential",
 )
 runtime = build_runtime(spec)
-for event in runtime.run(thread_id="t1", message="冻结订单 SO-001", actor="zhang"):
+user = Principal("zhang", frozenset({"sales"}))
+for event in runtime.run(thread_id="t1", message="冻结订单 SO-001", actor=user):
     ...  # token / tool / approval_required / done
+```
+
+给智能体加上知识库检索：
+
+```python
+from mfg_agent_platform.rag import make_search_tool
+from mfg_agent_platform.stores import build_knowledge_base
+
+kb = build_knowledge_base("main")
+kb.ingest_dir("kb")              # 增量：只处理有变化的文件；权限来自 kb/_access.json
+spec.tools.append(make_search_tool(kb))
 ```
 
 ## 目录结构
@@ -72,16 +122,27 @@ src/mfg_agent_platform/
   tools.py     工具规范：读/写、幂等、参数校验
   models.py    模型网关与数据驻留策略
   spec.py      AgentSpec：业务团队发布智能体的接口
-  stores.py    检查点与台账的创建
+  identity.py  Principal：调用人及其所属组
+  stores.py    按配置创建运行层和知识库
   config.py    配置
+  rag/
+    documents.py  解析器注册表与切分
+    text.py       中文分词、BM25、RRF 融合
+    embeddings.py OpenAI 兼容的嵌入接口
+    rerank.py     重排序：/rerank 接口或聊天模型
+    store.py      知识库：增量索引、权限过滤、混合检索
+    tool.py       给智能体用的检索工具
 apps/maintenance/  示例：设备维修助手（模拟 EAM 系统）
+apps/knowledge/    示例：企业知识助手
+kb/                合成示例语料与权限规则
+evals/             检索评测
 scripts/           真实模型上的冒烟测试
 docs/              架构与选型记录
 ```
 
 ## 路线图
 
-1. **RAG 组件**：从 agent-lab 迁移混合检索与引用溯源，增加制造业文档解析（PDF 表格、工艺卡）、重排序、按部门的访问权限，并建立检索评测集。
+1. ~~**RAG 组件**~~：已完成。后续计划：注册 Docling 解析器处理扫描件和复杂 PDF；增加回答忠实度评测（答案是否完全来自检索结果）；部署交叉编码器重排序。
 2. **接入与安全**：MCP 客户端和服务端、Skills、提示词注入防御（从 agent-lab 迁移）。
 3. **服务化**：FastAPI 流式接口、身份认证、按用户隔离会话，以及 Docker Compose 环境（PostgreSQL + pgvector、vLLM、LiteLLM、Langfuse）。
 4. **观测与评测**：OpenTelemetry 链路追踪、回归评测、任务成功率与成本看板。

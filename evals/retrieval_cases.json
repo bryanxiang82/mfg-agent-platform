@@ -1,0 +1,35 @@
+{
+  "default_groups": ["engineering", "quality"],
+  "cases": [
+    {"id": "alarm_2041", "question": "AL-2041 是什么报警？", "source": "maintenance/五轴加工中心维修手册.md", "text": "主轴温度超过 65"},
+    {"id": "spindle_hot_flow", "question": "主轴发烫，冷却水流量正常应该是多少？", "source": "maintenance/五轴加工中心维修手册.md", "text": "不低于 8 L/min"},
+    {"id": "bearing_runin", "question": "主轴换了新轴承以后要怎么磨合？", "source": "maintenance/五轴加工中心维修手册.md", "text": "跑合"},
+    {"id": "drawbar_force", "question": "拉刀力的标准值是多少？", "source": ["maintenance/五轴加工中心维修手册.md", "maintenance/设备保养周期表.csv"], "text": "18 kN"},
+    {"id": "spring_part_no", "question": "刀库碟形弹簧组的备件号是什么？", "source": "maintenance/五轴加工中心维修手册.md", "text": "SP-CNC-3307"},
+    {"id": "part_2210", "question": "SP-CNC-2210 是什么备件？", "source": "maintenance/五轴加工中心维修手册.md", "text": "冷水机过滤网"},
+    {"id": "servo_overload", "question": "X 轴伺服过载报警怎么查？", "source": "maintenance/五轴加工中心维修手册.md", "text": "负载率"},
+    {"id": "short_shot", "question": "注塑件有的地方没打满是什么原因？", "source": "maintenance/注塑机故障排查指南.md", "text": "短射"},
+    {"id": "pa66_drying", "question": "PA66 原料要怎么干燥？", "source": "maintenance/注塑机故障排查指南.md", "text": "80 °C 下干燥 4 小时"},
+    {"id": "flash", "question": "塑料件边上有毛刺薄片怎么处理？", "source": "maintenance/注塑机故障排查指南.md", "text": "飞边"},
+    {"id": "mold_change_escalate", "question": "换模用时超过多久要上报？", "source": "maintenance/注塑机故障排查指南.md", "text": "90 分钟"},
+    {"id": "hydraulic_oil_change", "question": "注塑机液压油多久换一次？", "source": "maintenance/设备保养周期表.csv", "text": "每 8000 小时"},
+    {"id": "agv_battery", "question": "AGV 电池多久检测一次？", "source": "maintenance/设备保养周期表.csv", "text": "电池容量检测"},
+    {"id": "gs2205_temper", "question": "GS-2205 的回火温度是多少？", "source": "process/齿轮轴热处理工艺参数.csv", "text": "GS-2205"},
+    {"id": "spline_carburize", "question": "20CrMnTi 花键轴渗碳要多长时间？", "source": "process/齿轮轴热处理工艺参数.csv", "text": "渗碳 8 h"},
+    {"id": "preheat", "question": "Q355B 厚板焊接前要预热到多少度？", "source": "process/焊接工艺规程_WPS-012.md", "text": "80–100 °C"},
+    {"id": "root_pass_current", "question": "打底焊用多大电流？", "source": "process/焊接工艺规程_WPS-012.md", "text": "160–180 A"},
+    {"id": "qr031_root_cause", "question": "QR-2026-031 的根本原因是什么？", "source": "quality/8D报告_QR-2026-031_输出齿轮轴硬度不足.md", "text": "热电偶漂移"},
+    {"id": "qr031_cost", "question": "输出齿轮轴硬度不够那次一共损失了多少钱？", "source": "quality/8D报告_QR-2026-031_输出齿轮轴硬度不足.md", "text": "8.6 万元"},
+    {"id": "loto_one_lock", "question": "检修上锁时每个人都要挂自己的锁吗？", "source": "safety/设备检修挂牌上锁LOTO规程.md", "text": "一人一锁"},
+    {"id": "loto_others_lock", "question": "同事的锁可以帮他解开吗？", "source": "safety/设备检修挂牌上锁LOTO规程.md", "text": "不得解除他人的锁"},
+    {"id": "hotel_shanghai", "question": "普通员工去上海出差住宿标准是多少？", "source": "admin/差旅费用报销制度.md", "text": "500 元/晚"},
+    {"id": "travel_allowance", "question": "出差每天有多少补贴？", "source": "admin/差旅费用报销制度.md", "text": "每天 100 元"},
+    {"id": "claim_deadline", "question": "出差回来多久之内要报销？", "source": "admin/差旅费用报销制度.md", "text": "15 个工作日"}
+  ],
+  "access_cases": [
+    {"id": "production_no_process", "question": "GS-2205 的回火温度是多少？", "groups": ["production"], "forbidden": ["process/"]},
+    {"id": "engineering_no_8d", "question": "QR-2026-031 的根本原因是什么？", "groups": ["engineering"], "forbidden": ["quality/"]},
+    {"id": "anonymous_no_8d", "question": "8D 报告 热电偶漂移 回火炉", "groups": [], "forbidden": ["quality/", "process/"]},
+    {"id": "production_no_weld", "question": "打底焊电流 Q355B 预热温度", "groups": ["production"], "forbidden": ["process/"]}
+  ]
+}
