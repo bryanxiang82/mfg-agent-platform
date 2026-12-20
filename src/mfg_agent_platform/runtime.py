@@ -1,0 +1,283 @@
+"""Agent runtime: runs an AgentSpec as a durable LangGraph graph.
+
+Graph:   START -> model -> (tool calls?) -> approve -> tools -> model ... -> END
+
+  model    calls the chat model
+  approve  pauses with interrupt() for tools that need approval. LangGraph
+           re-runs a node from its start when resuming, so this node has no
+           side effects; tools only run in the next node.
+  tools    runs approved tools: reads with a timeout and retries, writes at
+           most once per tool call through the ledger
+
+One runtime serves many conversations: state is checkpointed per thread_id,
+so history and paused approvals survive a restart.
+"""
+
+from __future__ import annotations
+
+import concurrent.futures
+import json
+import time
+from typing import Annotated, Any, Iterator, TypedDict
+
+from langchain_core.language_models import BaseChatModel
+from langchain_core.messages import AIMessage, AnyMessage, HumanMessage, SystemMessage, ToolMessage
+from langchain_core.runnables import RunnableConfig
+from langgraph.checkpoint.base import BaseCheckpointSaver
+from langgraph.config import get_stream_writer
+from langgraph.graph import END, START, StateGraph
+from langgraph.graph.message import add_messages
+from langgraph.types import Command, interrupt
+from pydantic import ValidationError
+
+from .ledger import Ledger, execution_key
+from .models import ModelGateway
+from .spec import AgentSpec
+from .tools import IDEMPOTENCY_PARAM, ToolDef, ToolRegistry, error_result, format_validation_error
+
+REJECTED_RESULT = error_result("rejected: the user did not approve this action; do not retry it")
+CANCELLED_RESULT = error_result("cancelled: the user sent a new message instead of approving")
+
+
+class ApprovalError(ValueError):
+    pass
+
+
+class ToolTimeout(Exception):
+    pass
+
+
+class AgentState(TypedDict):
+    messages: Annotated[list[AnyMessage], add_messages]
+    # tool_call_id -> {"approved": bool, "by": actor}, for the latest assistant message
+    decisions: dict[str, dict[str, Any]]
+    actor: str
+
+
+def _rounds_since_user(messages: list[AnyMessage]) -> int:
+    rounds = 0
+    for m in reversed(messages):
+        if isinstance(m, HumanMessage):
+            break
+        if isinstance(m, AIMessage):
+            rounds += 1
+    return rounds
+
+
+class AgentRuntime:
+    def __init__(
+        self,
+        spec: AgentSpec,
+        *,
+        checkpointer: BaseCheckpointSaver,
+        ledger: Ledger,
+        gateway: ModelGateway | None = None,
+        llm: BaseChatModel | None = None,
+        retry_backoff_s: float = 0.5,
+    ):
+        """llm: a chat model to use instead of the gateway's (for tests)."""
+        self.spec = spec
+        self.tools = ToolRegistry(spec.tools)
+        self.ledger = ledger
+        self.retry_backoff_s = retry_backoff_s
+        if llm is None:
+            llm = (gateway or ModelGateway()).chat_model(spec.model_profile, spec.data_class)
+        self.llm = llm.bind_tools(self.tools.schemas()) if spec.tools else llm
+        self.system_prompt = "\n\n".join([spec.system_prompt, *self.tools.guidance()])
+        self._pool = concurrent.futures.ThreadPoolExecutor(max_workers=8, thread_name_prefix="tool")
+        self.graph = self._build_graph().compile(checkpointer=checkpointer)
+
+    # ---- graph ------------------------------------------------------------
+
+    def _build_graph(self) -> StateGraph:
+        graph = StateGraph(AgentState)
+        graph.add_node("model", self._model_node)
+        graph.add_node("approve", self._approve_node)
+        graph.add_node("tools", self._tools_node)
+        graph.add_edge(START, "model")
+        graph.add_conditional_edges("model", self._after_model, ["approve", END])
+        graph.add_edge("approve", "tools")
+        graph.add_conditional_edges("tools", self._after_tools, ["model", END])
+        return graph
+
+    def _model_node(self, state: AgentState) -> dict:
+        reply = self.llm.invoke([SystemMessage(self.system_prompt), *state["messages"]])
+        return {"messages": [reply], "decisions": {}}
+
+    def _after_model(self, state: AgentState) -> str:
+        last = state["messages"][-1]
+        return "approve" if isinstance(last, AIMessage) and last.tool_calls else END
+
+    def _approve_node(self, state: AgentState) -> dict:
+        decisions: dict[str, dict[str, Any]] = {}
+        for call in state["messages"][-1].tool_calls:
+            tool_def = self.tools.get(call["name"])
+            if tool_def and tool_def.requires_approval:
+                answer = interrupt({
+                    "name": call["name"],
+                    "args": call["args"],
+                    "reason": f"{call['name']} changes data in an external system"
+                    if tool_def.side_effect == "write" else f"{call['name']} requires approval",
+                })
+                decisions[call["id"]] = answer
+        return {"decisions": decisions}
+
+    def _tools_node(self, state: AgentState, config: RunnableConfig) -> dict:
+        write = get_stream_writer()
+        thread_id = config["configurable"]["thread_id"]
+        results = []
+        for call in state["messages"][-1].tool_calls:
+            decision = state["decisions"].get(call["id"])
+            if decision and not decision["approved"]:
+                results.append(ToolMessage(REJECTED_RESULT, tool_call_id=call["id"], name=call["name"]))
+                continue
+            write({"type": "tool", "name": call["name"], "args": call["args"]})
+            actor = decision["by"] if decision else state["actor"]
+            result = self._execute(call, thread_id, actor)
+            results.append(ToolMessage(result, tool_call_id=call["id"], name=call["name"]))
+        return {"messages": results}
+
+    def _after_tools(self, state: AgentState) -> str:
+        return END if _rounds_since_user(state["messages"]) >= self.spec.max_tool_rounds else "model"
+
+    # ---- tool execution ---------------------------------------------------
+
+    def _execute(self, call: dict, thread_id: str, actor: str) -> str:
+        tool_def = self.tools.get(call["name"])
+        if tool_def is None:
+            return error_result(f"unknown tool: {call['name']}")
+        try:
+            args = tool_def.validate(call["args"])
+        except ValidationError as exc:
+            return format_validation_error(exc)
+        if tool_def.side_effect == "read":
+            return self._call_with_retries(tool_def, args)
+        return self._execute_write(tool_def, args, call["id"], thread_id, actor)
+
+    def _execute_write(self, tool_def: ToolDef, args: dict, call_id: str, thread_id: str, actor: str) -> str:
+        key = execution_key(thread_id, call_id)
+        previous = self.ledger.get(key)
+        if previous and previous.status in ("succeeded", "failed", "unknown"):
+            return previous.result or ""
+        if previous and not tool_def.idempotent:
+            result = error_result(
+                "outcome unknown: the previous attempt was interrupted; "
+                "a person must check the target system before trying again",
+                tool=tool_def.name,
+            )
+            self.ledger.finish(key, "unknown", result)
+            self.ledger.audit(thread_id, actor, "write_unknown", tool=tool_def.name, key=key, args=args)
+            return result
+
+        if tool_def.accepts_idempotency_key:
+            args = {**args, IDEMPOTENCY_PARAM: key}
+        self.ledger.start(key, thread_id, call_id, tool_def.name, args, actor)
+        try:
+            result = self._call_with_retries(tool_def, args, raise_errors=True)
+        except ToolTimeout:
+            # A timed-out call may still complete in the background.
+            result = error_result(
+                f"{tool_def.name} timed out after {tool_def.timeout_s} s; outcome unknown, "
+                "do not retry until a person has checked the target system",
+            )
+            self.ledger.finish(key, "unknown", result)
+            self.ledger.audit(thread_id, actor, "write_unknown", tool=tool_def.name, key=key, args=args)
+            return result
+        except Exception as exc:
+            result = error_result(str(exc), tool=tool_def.name)
+            self.ledger.finish(key, "failed", result)
+            self.ledger.audit(thread_id, actor, "write_failed", tool=tool_def.name, key=key, args=args)
+            return result
+        self.ledger.finish(key, "succeeded", result)
+        self.ledger.audit(thread_id, actor, "write_succeeded", tool=tool_def.name, key=key, args=args)
+        return result
+
+    def _call_with_retries(self, tool_def: ToolDef, args: dict, raise_errors: bool = False) -> str:
+        attempts = 1 + (tool_def.retries if tool_def.retryable else 0)
+        for attempt in range(attempts):
+            try:
+                return self._call_once(tool_def, args)
+            except Exception as exc:
+                if attempt + 1 < attempts:
+                    time.sleep(self.retry_backoff_s * 2 ** attempt)
+                    continue
+                if raise_errors:
+                    raise
+                if isinstance(exc, ToolTimeout):
+                    return error_result(f"{tool_def.name} timed out after {tool_def.timeout_s} s")
+                return error_result(str(exc), tool=tool_def.name)
+        raise AssertionError("unreachable")
+
+    def _call_once(self, tool_def: ToolDef, args: dict) -> str:
+        future = self._pool.submit(tool_def.func, **args)
+        try:
+            result = future.result(timeout=tool_def.timeout_s)
+        except concurrent.futures.TimeoutError:
+            raise ToolTimeout(tool_def.name) from None
+        return result if isinstance(result, str) else json.dumps(result, ensure_ascii=False, default=str)
+
+    # ---- public API -------------------------------------------------------
+
+    def run(self, thread_id: str, message: str, actor: str) -> Iterator[dict]:
+        """Send a user message; yields token, tool, approval_required and done events."""
+        self._cancel_pending(thread_id)
+        self.ledger.audit(thread_id, actor, "message", chars=len(message))
+        return self._stream(thread_id, {"messages": [HumanMessage(message)], "actor": actor})
+
+    def resume(self, thread_id: str, approval_id: str, approved: bool, actor: str) -> Iterator[dict]:
+        pending = self.pending(thread_id)
+        if pending is None:
+            raise ApprovalError("no tool call is waiting for approval")
+        if approval_id != pending["id"]:
+            raise ApprovalError(f"approval {approval_id!r} is not the pending one")
+        self.ledger.audit(
+            thread_id, actor, "approved" if approved else "rejected",
+            tool=pending["name"], args=pending["args"],
+        )
+        return self._stream(thread_id, Command(resume={"approved": approved, "by": actor}))
+
+    def pending(self, thread_id: str) -> dict[str, Any] | None:
+        state = self.graph.get_state(self._config(thread_id))
+        if not state.interrupts:
+            return None
+        intr = state.interrupts[0]
+        return {"id": intr.id, **intr.value}
+
+    def messages(self, thread_id: str) -> list[AnyMessage]:
+        return self.graph.get_state(self._config(thread_id)).values.get("messages", [])
+
+    def _config(self, thread_id: str) -> dict:
+        return {
+            "configurable": {"thread_id": thread_id},
+            "recursion_limit": 4 * self.spec.max_tool_rounds + 5,
+        }
+
+    def _cancel_pending(self, thread_id: str) -> None:
+        """A new message abandons a paused approval: its tool calls are answered as cancelled."""
+        config = self._config(thread_id)
+        state = self.graph.get_state(config)
+        messages = state.values.get("messages", [])
+        if state.interrupts and messages and isinstance(messages[-1], AIMessage):
+            cancelled = [
+                ToolMessage(CANCELLED_RESULT, tool_call_id=c["id"], name=c["name"])
+                for c in messages[-1].tool_calls
+            ]
+            self.graph.update_state(config, {"messages": cancelled}, as_node="tools")
+
+    def _stream(self, thread_id: str, graph_input: Any) -> Iterator[dict]:
+        config = self._config(thread_id)
+        for mode, data in self.graph.stream(graph_input, config, stream_mode=["messages", "custom"]):
+            if mode == "messages":
+                chunk, meta = data
+                text = chunk.content if isinstance(chunk.content, str) else ""
+                if meta.get("langgraph_node") == "model" and text:
+                    yield {"type": "token", "text": text}
+            else:
+                yield data
+        pending = self.pending(thread_id)
+        if pending:
+            yield {"type": "approval_required", **pending}
+            return
+        messages = self.messages(thread_id)
+        last = messages[-1] if messages else None
+        yield {"type": "done", "reply": last.content if isinstance(last, AIMessage) else ""}

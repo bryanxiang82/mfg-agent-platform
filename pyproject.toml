@@ -1,0 +1,28 @@
+[project]
+name = "mfg-agent-platform"
+version = "0.1.0"
+description = "An agent platform for manufacturing: shared runtime, governance and RAG, with business agents built on top"
+readme = "README.md"
+requires-python = ">=3.13"
+dependencies = [
+    "langchain-core>=1.4.0",
+    "langchain-openai>=1.1.0",
+    "langgraph>=1.2.0",
+    "langgraph-checkpoint-sqlite>=3.2.0",
+    "pydantic>=2.13",
+    "pydantic-settings>=2.14",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=9.0"]
+
+[build-system]
+requires = ["setuptools>=75"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = [".", "src"]
