@@ -1,0 +1,9 @@
+{
+  "success_rate": 0.958,
+  "by_agent": {
+    "knowledge": 1.0,
+    "maintenance": 0.917
+  },
+  "model": "qwen3:8b",
+  "judge": "local"
+}

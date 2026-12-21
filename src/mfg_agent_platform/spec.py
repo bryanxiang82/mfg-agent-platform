@@ -19,6 +19,10 @@ class AgentSpec:
     # The most sensitive data the agent sees; "confidential" pins it to local models.
     data_class: DataClass = "internal"
     max_tool_rounds: int = 10
+    # A read tool run on every user message before the model answers, with the
+    # message as its `query` argument: retrieval as a fixed step rather than a
+    # choice the model may skip.
+    prefetch_tool: str | None = None
     # Spotlighting, detection and taint-based approval (see safety.py); off only for evaluations.
     injection_defense: bool = True
     version: str = "0.1.0"

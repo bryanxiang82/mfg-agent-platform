@@ -3,6 +3,8 @@ from __future__ import annotations
 import json
 import threading
 
+import pytest
+
 from langchain_core.messages import ToolMessage
 
 from mfg_agent_platform.ledger import Ledger, execution_key
@@ -229,6 +231,34 @@ def test_new_message_cancels_a_pending_approval():
     assert tool_results(runtime) == [CANCELLED_RESULT]
     assert runtime.pending("t") is None
     assert backend.writes == []
+
+
+def test_prefetch_runs_the_tool_before_the_model():
+    queries = []
+
+    def search(query: str) -> str:
+        queries.append(query)
+        return "资料：AL-2041 表示主轴温度超过 65 °C"
+
+    runtime, llm = make_runtime([make_tool(search, "search")], [say("主轴温度超过 65 °C [1]")],
+                                prefetch_tool="search")
+    events = drain(runtime.run("t", "AL-2041 是什么报警？", "alice"))
+    assert queries == ["AL-2041 是什么报警？"]
+    assert events[0] == {"type": "tool", "name": "search", "args": {"query": "AL-2041 是什么报警？"}}
+    assert "65 °C" in llm.seen[0][-1].content  # the model saw the result in its first call
+
+
+def test_prefetch_tool_must_exist():
+    with pytest.raises(ValueError, match="prefetch_tool"):
+        make_runtime([], [], prefetch_tool="search")
+
+
+def test_approved_write_results_say_so():
+    backend = Backend()
+    runtime, _ = make_runtime(tools_for(backend), [call("write", {"code": "A"}), say("ok")])
+    pending = drain(runtime.run("t", "file it", "alice"))[-1]
+    drain(runtime.resume("t", pending["id"], True, "bob"))
+    assert tool_results(runtime)[0].startswith("【已由 bob 批准并执行成功】")
 
 
 def test_threads_are_isolated():

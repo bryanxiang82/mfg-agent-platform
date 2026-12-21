@@ -52,4 +52,6 @@ class ModelGateway:
             temperature=p.temperature,
             timeout=p.timeout_s,
             max_retries=p.max_retries,
+            # Token usage while streaming; without it, usage is missing from streamed replies.
+            stream_usage=True,
         )

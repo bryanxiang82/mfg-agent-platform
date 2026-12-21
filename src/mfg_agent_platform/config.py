@@ -27,6 +27,10 @@ class ModelProfile(BaseModel):
     temperature: float = 0.0
     timeout_s: float = 120.0
     max_retries: int = 2
+    # Price per million tokens (CNY), for cost reporting; for local models, an
+    # amortized GPU cost if you want one.
+    input_price: float = 0.0
+    output_price: float = 0.0
 
 
 class EmbeddingProfile(BaseModel):
@@ -62,6 +66,10 @@ class Settings(BaseSettings):
     embeddings: EmbeddingProfile = EmbeddingProfile()
     reranker: RerankerProfile | None = None
     data_dir: str = "data"
+    # OpenTelemetry export, e.g. Langfuse: http://langfuse:3000/api/public/otel/v1/traces
+    otlp_endpoint: str = ""
+    # Headers for the exporter, e.g. {"Authorization": "Basic <base64 public:secret>"}
+    otlp_headers: dict[str, str] = {}
 
     @property
     def checkpoint_db(self) -> str:
@@ -70,6 +78,10 @@ class Settings(BaseSettings):
     @property
     def ledger_db(self) -> str:
         return os.path.join(self.data_dir, "ledger.db")
+
+    @property
+    def metrics_db(self) -> str:
+        return os.path.join(self.data_dir, "metrics.db")
 
     def knowledge_db(self, name: str) -> str:
         return os.path.join(self.data_dir, f"kb-{name}.db")

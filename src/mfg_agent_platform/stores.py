@@ -13,6 +13,7 @@ from .models import ModelGateway
 from .rag import HttpReranker, KnowledgeBase, OpenAICompatibleEmbedder
 from .runtime import AgentRuntime
 from .spec import AgentSpec
+from .telemetry import RunStore, configure_tracing
 
 
 def sqlite_checkpointer(path: str) -> SqliteSaver:
@@ -32,9 +33,11 @@ def build_knowledge_base(name: str, settings: Settings | None = None) -> Knowled
 
 def build_runtime(spec: AgentSpec, settings: Settings | None = None) -> AgentRuntime:
     settings = settings or get_settings()
+    configure_tracing(settings.otlp_endpoint, settings.otlp_headers)
     return AgentRuntime(
         spec,
         checkpointer=sqlite_checkpointer(settings.checkpoint_db),
         ledger=Ledger(settings.ledger_db),
         gateway=ModelGateway(settings),
+        runs=RunStore(settings.metrics_db),
     )

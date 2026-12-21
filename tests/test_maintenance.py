@@ -28,7 +28,9 @@ def test_repair_request_flow_with_approval():
     assert pending["args"]["priority"] == "urgent"
 
     assert drain(runtime.resume("line-a", pending["id"], True, "li"))[-1]["reply"] == "已创建报修单 RR-1001。"
-    request = json.loads([m for m in runtime.messages("line-a") if isinstance(m, ToolMessage)][-1].content)
+    note, body = [m for m in runtime.messages("line-a") if isinstance(m, ToolMessage)][-1].content.split("\n", 1)
+    assert note == "【已由 li 批准并执行成功】"
+    request = json.loads(body)
     assert request["number"] == "RR-1001"
     assert list(eam.requests) == ["RR-1001"]
 
