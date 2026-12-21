@@ -12,10 +12,12 @@ dependencies = [
     "pydantic>=2.13",
     "pydantic-settings>=2.14",
     "httpx>=0.28",
+    "mcp>=2.3,<3",
     "numpy>=2.1",
     "openai>=1.60",
     "openpyxl>=3.1",
     "pypdf>=5.0",
+    "pyyaml>=6.0",
     "python-docx>=1.1",
 ]
 

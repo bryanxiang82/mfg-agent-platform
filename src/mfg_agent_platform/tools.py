@@ -31,10 +31,21 @@ INJECTED_PARAMS = frozenset({IDEMPOTENCY_PARAM, PRINCIPAL_PARAM})
 
 @dataclass
 class ToolDef:
+    """A tool the runtime can call.
+
+    Parameters are described either by a pydantic model (Python tools, which
+    are validated here) or by a ready-made JSON Schema (e.g. from an MCP
+    server, which validates its own input).
+    """
+
     name: str
     description: str
     func: Callable[..., Any]
-    args_model: type[BaseModel]
+    args_model: type[BaseModel] | None = None
+    input_schema: dict | None = None
+    # Parameters the runtime fills in (IDEMPOTENCY_PARAM, PRINCIPAL_PARAM);
+    # hidden from the model and dropped if the model sends them.
+    injected: frozenset[str] = frozenset()
     side_effect: Literal["read", "write"] = "read"
     requires_approval: bool = False
     # Retrying with the same idempotency key cannot cause a duplicate write.
@@ -49,29 +60,42 @@ class ToolDef:
 
     @property
     def accepts_idempotency_key(self) -> bool:
-        return IDEMPOTENCY_PARAM in inspect.signature(self.func).parameters
+        return IDEMPOTENCY_PARAM in self.injected
 
     @property
     def accepts_principal(self) -> bool:
-        return PRINCIPAL_PARAM in inspect.signature(self.func).parameters
+        return PRINCIPAL_PARAM in self.injected
 
     @property
     def retryable(self) -> bool:
         return self.side_effect == "read" or self.idempotent
 
+    def parameters(self) -> dict:
+        if self.args_model is not None:
+            return self.args_model.model_json_schema()
+        schema = dict(self.input_schema or {"type": "object", "properties": {}})
+        schema["properties"] = {k: v for k, v in schema.get("properties", {}).items() if k not in self.injected}
+        if "required" in schema:
+            schema["required"] = [r for r in schema["required"] if r not in self.injected]
+        return schema
+
     def schema(self) -> dict:
         """OpenAI function-calling schema."""
         return {
             "type": "function",
-            "function": {
-                "name": self.name,
-                "description": self.description,
-                "parameters": self.args_model.model_json_schema(),
-            },
+            "function": {"name": self.name, "description": self.description, "parameters": self.parameters()},
         }
 
     def validate(self, args: dict[str, Any]) -> dict[str, Any]:
-        return self.args_model.model_validate(args).model_dump()
+        if self.args_model is not None:
+            return self.args_model.model_validate(args).model_dump()
+        args = {k: v for k, v in args.items() if k not in self.injected}
+        missing = [r for r in self.parameters().get("required", []) if r not in args]
+        if missing:
+            raise ValidationError.from_exception_data(
+                self.name, [{"type": "missing", "loc": (m,), "input": args} for m in missing]
+            )
+        return args
 
 
 def make_tool(
@@ -93,8 +117,9 @@ def make_tool(
     Write tools require approval unless requires_approval=False is passed.
     """
     descriptions = param_descriptions or {}
+    params = inspect.signature(func).parameters
     fields: dict[str, Any] = {}
-    for pname, p in inspect.signature(func).parameters.items():
+    for pname, p in params.items():
         if pname in INJECTED_PARAMS:
             continue
         annotation = p.annotation if p.annotation is not inspect.Parameter.empty else str
@@ -102,13 +127,15 @@ def make_tool(
         fields[pname] = (annotation, Field(default, description=descriptions.get(pname)))
     tool_name = name or func.__name__
     args_model = create_model(f"{tool_name}_args", **fields)
-    if idempotent and side_effect == "write" and IDEMPOTENCY_PARAM not in inspect.signature(func).parameters:
+    injected = INJECTED_PARAMS & set(params)
+    if idempotent and side_effect == "write" and IDEMPOTENCY_PARAM not in injected:
         raise ValueError(f"idempotent write tool {tool_name!r} must accept {IDEMPOTENCY_PARAM!r}")
     return ToolDef(
         name=tool_name,
         description=description,
         func=func,
         args_model=args_model,
+        injected=frozenset(injected),
         side_effect=side_effect,
         requires_approval=(side_effect == "write") if requires_approval is None else requires_approval,
         idempotent=idempotent,

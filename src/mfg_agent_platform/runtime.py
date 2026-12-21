@@ -33,6 +33,7 @@ from pydantic import ValidationError
 from .identity import Principal, as_principal
 from .ledger import Ledger, execution_key
 from .models import ModelGateway
+from .safety import SAFETY_PROMPT, approval_reason, untrusted_sources, wrap_untrusted
 from .spec import AgentSpec
 from .tools import (
     IDEMPOTENCY_PARAM,
@@ -92,7 +93,9 @@ class AgentRuntime:
         if llm is None:
             llm = (gateway or ModelGateway()).chat_model(spec.model_profile, spec.data_class)
         self.llm = llm.bind_tools(self.tools.schemas()) if spec.tools else llm
-        self.system_prompt = "\n\n".join([spec.system_prompt, *self.tools.guidance()])
+        self.defense = spec.injection_defense
+        safety = [SAFETY_PROMPT] if self.defense and any(t.untrusted_output for t in self.tools) else []
+        self.system_prompt = "\n\n".join([spec.system_prompt, *self.tools.guidance(), *safety])
         self._pool = concurrent.futures.ThreadPoolExecutor(max_workers=8, thread_name_prefix="tool")
         self.graph = self._build_graph().compile(checkpointer=checkpointer)
 
@@ -118,17 +121,12 @@ class AgentRuntime:
         return "approve" if isinstance(last, AIMessage) and last.tool_calls else END
 
     def _approve_node(self, state: AgentState) -> dict:
+        tainted_by = untrusted_sources(state["messages"], self.tools) if self.defense else []
         decisions: dict[str, dict[str, Any]] = {}
         for call in state["messages"][-1].tool_calls:
-            tool_def = self.tools.get(call["name"])
-            if tool_def and tool_def.requires_approval:
-                answer = interrupt({
-                    "name": call["name"],
-                    "args": call["args"],
-                    "reason": f"{call['name']} changes data in an external system"
-                    if tool_def.side_effect == "write" else f"{call['name']} requires approval",
-                })
-                decisions[call["id"]] = answer
+            reason = approval_reason(self.tools.get(call["name"]), tainted_by)
+            if reason:
+                decisions[call["id"]] = interrupt({"name": call["name"], "args": call["args"], "reason": reason})
         return {"decisions": decisions}
 
     def _tools_node(self, state: AgentState, config: RunnableConfig) -> dict:
@@ -144,6 +142,13 @@ class AgentRuntime:
             write({"type": "tool", "name": call["name"], "args": call["args"]})
             actor = decision["by"] if decision else principal.user_id
             result = self._execute(call, thread_id, actor, principal)
+            tool_def = self.tools.get(call["name"])
+            if self.defense and tool_def and tool_def.untrusted_output:
+                result, flags = wrap_untrusted(call["name"], result)
+                if flags:
+                    write({"type": "injection_detected", "name": call["name"], "phrases": flags})
+                    self.ledger.audit(thread_id, principal.user_id, "injection_detected",
+                                      tool=call["name"], phrases=flags)
             results.append(ToolMessage(result, tool_call_id=call["id"], name=call["name"]))
         return {"messages": results}
 

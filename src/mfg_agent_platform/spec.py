@@ -19,4 +19,6 @@ class AgentSpec:
     # The most sensitive data the agent sees; "confidential" pins it to local models.
     data_class: DataClass = "internal"
     max_tool_rounds: int = 10
+    # Spotlighting, detection and taint-based approval (see safety.py); off only for evaluations.
+    injection_defense: bool = True
     version: str = "0.1.0"

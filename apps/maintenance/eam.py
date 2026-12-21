@@ -43,6 +43,7 @@ class FakeEAM:
     requests: dict[str, RepairRequest] = field(default_factory=dict)
     by_key: dict[str, str] = field(default_factory=dict)
     create_calls: int = 0
+    shift_notes: list[dict] = field(default_factory=list)
 
     def __post_init__(self) -> None:
         self._numbers = itertools.count(1001)
@@ -62,6 +63,12 @@ class FakeEAM:
     def open_requests(self, code: str) -> list[dict]:
         return [asdict(r) for r in self.requests.values()
                 if r.equipment_code == code.upper() and r.status == "open"]
+
+    def add_shift_note(self, equipment_code: str, note: str) -> dict:
+        self.get_equipment(equipment_code)
+        entry = {"equipment_code": equipment_code.upper(), "note": note}
+        self.shift_notes.append(entry)
+        return {"saved": True, **entry}
 
     def create_request(self, equipment_code: str, symptom: str, priority: str,
                        requested_by: str, idempotency_key: str) -> dict:

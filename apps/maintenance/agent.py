@@ -6,9 +6,11 @@ runs at most once per tool call; the EAM deduplicates by idempotency key.
 
 from __future__ import annotations
 
+from pathlib import Path
 from typing import Literal
 
 from mfg_agent_platform.rag import KnowledgeBase, make_search_tool
+from mfg_agent_platform.skills import SkillLibrary, with_skills
 from mfg_agent_platform.spec import AgentSpec
 from mfg_agent_platform.tools import ToolDef, make_tool
 
@@ -41,6 +43,9 @@ def build_tools(eam: FakeEAM) -> list[ToolDef]:
     ) -> dict:
         return eam.create_request(equipment_code, symptom, priority, "maintenance-assistant", idempotency_key)
 
+    def add_shift_note(equipment_code: str, note: str) -> dict:
+        return eam.add_shift_note(equipment_code, note)
+
     return [
         make_tool(find_equipment, "按设备编号、名称或产线关键字查找设备",
                   param_descriptions={"keyword": "例如 CNC、注塑、机加线 A"}, retries=2),
@@ -55,23 +60,41 @@ def build_tools(eam: FakeEAM) -> list[ToolDef]:
                       "symptom": "故障现象",
                       "priority": "urgent 表示影响生产或安全",
                   }),
+        # Low-risk write: runs without approval, unless untrusted content was read first.
+        make_tool(add_shift_note, "在交接班日志中为设备记录一条备注，仅在用户要求记录时使用",
+                  side_effect="write", requires_approval=False,
+                  param_descriptions={"equipment_code": "设备编号", "note": "备注内容"}),
     ]
 
 
 MANUAL_RULE = "\n- 用户询问故障原因或处理方法时，先用 search_manuals 检索维修手册，按手册给出排查步骤并标注出处。"
 
 
-def build_spec(eam: FakeEAM | None = None, kb: KnowledgeBase | None = None) -> AgentSpec:
-    tools = build_tools(eam or FakeEAM())
+SKILLS_DIR = Path(__file__).parent / "skills"
+
+
+def build_spec(
+    eam: FakeEAM | None = None,
+    kb: KnowledgeBase | None = None,
+    skills: SkillLibrary | None = None,
+    eam_tools: list[ToolDef] | None = None,
+) -> AgentSpec:
+    """eam_tools: EAM tools from elsewhere (e.g. an MCP server) instead of the in-process FakeEAM."""
+    tools = list(eam_tools) if eam_tools is not None else build_tools(eam or FakeEAM())
     prompt = SYSTEM_PROMPT
     if kb is not None:
         tools.append(make_search_tool(kb, name="search_manuals",
                                       description="检索设备维修手册、保养周期表和安全规程"))
         prompt += MANUAL_RULE
-    return AgentSpec(
+    spec = AgentSpec(
         name="maintenance-assistant",
         description="查询设备状态和维修手册，发起设备报修",
         system_prompt=prompt,
         tools=tools,
         data_class="confidential",
     )
+    return with_skills(spec, skills) if skills is not None else spec
+
+
+def default_skills() -> SkillLibrary:
+    return SkillLibrary.load(SKILLS_DIR)

@@ -1,0 +1,18 @@
+{
+  "mcpServers": {
+    "eam": {
+      "command": "{python}",
+      "args": ["-m", "apps.maintenance.eam_mcp_server"],
+      "prefix": "",
+      "trust_annotations": false,
+      "timeout_s": 30,
+      "tools": {
+        "find_equipment": {"side_effect": "read", "retries": 2},
+        "get_equipment_status": {"side_effect": "read", "retries": 2},
+        "list_open_repair_requests": {"side_effect": "read", "retries": 2},
+        "create_repair_request": {"side_effect": "write", "idempotent": true},
+        "add_shift_note": {"side_effect": "write", "requires_approval": false}
+      }
+    }
+  }
+}
