@@ -77,6 +77,8 @@ class RunStats:
     output_tokens: int = 0
     tools: list[ToolCallStat] = field(default_factory=list)
     injection_flags: int = 0
+    # Replies the output guard sent back for correction or replaced.
+    guard_interventions: int = 0
     outcome: Outcome = "answered"
     error: str = ""
     cost: float = 0.0
@@ -101,10 +103,13 @@ CREATE TABLE IF NOT EXISTS runs (
     seconds REAL NOT NULL, llm_calls INTEGER NOT NULL, llm_seconds REAL NOT NULL,
     input_tokens INTEGER NOT NULL, output_tokens INTEGER NOT NULL, tool_calls INTEGER NOT NULL,
     tool_errors INTEGER NOT NULL, injection_flags INTEGER NOT NULL, outcome TEXT NOT NULL,
-    error TEXT NOT NULL, cost REAL NOT NULL, tools TEXT NOT NULL
+    error TEXT NOT NULL, cost REAL NOT NULL, tools TEXT NOT NULL,
+    guard_interventions INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS runs_agent ON runs (agent, version, started);
 """
+# Columns added after the first version, for databases created before them.
+_MIGRATIONS = ["ALTER TABLE runs ADD COLUMN guard_interventions INTEGER NOT NULL DEFAULT 0"]
 
 
 def _percentile(values: list[float], p: float) -> float:
@@ -122,15 +127,23 @@ class RunStore:
             os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
         self._db = sqlite3.connect(path, check_same_thread=False, isolation_level=None)
         self._db.executescript(_SCHEMA)
+        columns = {row[1] for row in self._db.execute("PRAGMA table_info(runs)")}
+        for statement in _MIGRATIONS:
+            if statement.split("ADD COLUMN ")[1].split()[0] not in columns:
+                self._db.execute(statement)
         self._lock = threading.Lock()
 
     def save(self, s: RunStats) -> None:
         with self._lock:
             self._db.execute(
-                "INSERT OR REPLACE INTO runs VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "INSERT OR REPLACE INTO runs (run_id, agent, version, thread_id, user, kind, model, started, "
+                "seconds, llm_calls, llm_seconds, input_tokens, output_tokens, tool_calls, tool_errors, "
+                "injection_flags, outcome, error, cost, tools, guard_interventions) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (s.run_id, s.agent, s.version, s.thread_id, s.user, s.kind, s.model, s.started, s.seconds,
                  s.llm_calls, s.llm_seconds, s.input_tokens, s.output_tokens, len(s.tools), s.tool_errors,
-                 s.injection_flags, s.outcome, s.error, s.cost, json.dumps([asdict(t) for t in s.tools])),
+                 s.injection_flags, s.outcome, s.error, s.cost, json.dumps([asdict(t) for t in s.tools]),
+                 s.guard_interventions),
             )
 
     def runs(self, agent: str | None = None, since: float = 0.0) -> list[dict[str, Any]]:
@@ -164,5 +177,6 @@ class RunStore:
                 "cost": sum(r["cost"] for r in rs),
                 "cost_per_run": sum(r["cost"] for r in rs) / n,
                 "injection_flags": sum(r["injection_flags"] for r in rs),
+                "guard_interventions": sum(r["guard_interventions"] for r in rs),
             }
         return out

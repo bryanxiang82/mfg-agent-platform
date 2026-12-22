@@ -26,12 +26,13 @@ def main() -> int:
         print("no runs recorded")
         return 0
     header = f"{'agent@version':<32}{'runs':>6}{'done':>7}{'tool err':>9}{'p50 s':>8}{'p95 s':>8}" \
-             f"{'in tok':>8}{'out tok':>8}{'cost':>9}{'inject':>7}"
+             f"{'in tok':>8}{'out tok':>8}{'cost':>9}{'inject':>7}{'guard':>7}"
     print(header)
     for key, m in sorted(summary.items()):
         print(f"{key:<32}{m['runs']:>6}{m['completion_rate']:>7.0%}{m['tool_error_rate']:>9.0%}"
               f"{m['p50_seconds']:>8.1f}{m['p95_seconds']:>8.1f}{m['avg_input_tokens']:>8.0f}"
-              f"{m['avg_output_tokens']:>8.0f}{m['cost']:>9.4f}{m['injection_flags']:>7}")
+              f"{m['avg_output_tokens']:>8.0f}{m['cost']:>9.4f}{m['injection_flags']:>7}"
+              f"{m['guard_interventions']:>7}")
     return 0
 
 

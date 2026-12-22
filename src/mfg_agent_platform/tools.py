@@ -56,6 +56,9 @@ class ToolDef:
     retries: int = 0
     # When and how to use the tool, added to the system prompt.
     guidance: str = ""
+    # For write tools: regexes matching a reply that says the action was done,
+    # checked by the output guard (guards.py).
+    claim_patterns: tuple[str, ...] = ()
     tags: tuple[str, ...] = field(default_factory=tuple)
 
     @property
@@ -111,6 +114,7 @@ def make_tool(
     retries: int = 0,
     guidance: str = "",
     param_descriptions: dict[str, str] | None = None,
+    claim_patterns: tuple[str, ...] = (),
 ) -> ToolDef:
     """Build a ToolDef from a typed Python function.
 
@@ -143,6 +147,7 @@ def make_tool(
         timeout_s=timeout_s,
         retries=retries,
         guidance=guidance,
+        claim_patterns=tuple(claim_patterns),
     )
 
 

@@ -23,6 +23,9 @@ class AgentSpec:
     # message as its `query` argument: retrieval as a fixed step rather than a
     # choice the model may skip.
     prefetch_tool: str | None = None
+    # Identifiers (regexes) a reply may only mention if a tool result or user
+    # message contains them, e.g. r"RR-\d+" for repair request numbers.
+    reference_patterns: list[str] = field(default_factory=list)
     # Spotlighting, detection and taint-based approval (see safety.py); off only for evaluations.
     injection_defense: bool = True
     version: str = "0.1.0"

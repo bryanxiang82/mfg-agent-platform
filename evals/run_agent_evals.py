@@ -124,7 +124,8 @@ def main() -> int:
           f"avg tokens per case: {summary['avg_tokens']}   elapsed: {time.perf_counter() - started:.0f} s")
     for key, m in summary["runtime_metrics"].items():
         print(f"{key}: runs={m['runs']} completion={m['completion_rate']:.0%} "
-              f"tool errors={m['tool_error_rate']:.0%} p95={m['p95_seconds']:.1f} s cost={m['cost']:.4f}")
+              f"tool errors={m['tool_error_rate']:.0%} p95={m['p95_seconds']:.1f} s cost={m['cost']:.4f} "
+              f"guard interventions={m['guard_interventions']}")
 
     out = Path(settings.data_dir) / "agent_eval_results.json"
     out.parent.mkdir(parents=True, exist_ok=True)

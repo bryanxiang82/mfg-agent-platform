@@ -167,6 +167,7 @@ class MCPBridge:
                 timeout_s=float(policy.get("timeout_s", timeout)),
                 retries=int(policy.get("retries", 0)),
                 guidance=policy.get("guidance", ""),
+                claim_patterns=tuple(policy.get("claim_patterns", ())),
             ))
         self.tools.extend(added)
         self.servers[server] = [t.name for t in added]

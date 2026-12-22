@@ -23,7 +23,14 @@ import uuid
 from typing import Annotated, Any, Iterator, TypedDict
 
 from langchain_core.language_models import BaseChatModel
-from langchain_core.messages import AIMessage, AnyMessage, HumanMessage, SystemMessage, ToolMessage
+from langchain_core.messages import (
+    AIMessage,
+    AnyMessage,
+    HumanMessage,
+    RemoveMessage,
+    SystemMessage,
+    ToolMessage,
+)
 from langchain_core.runnables import RunnableConfig
 from langgraph.checkpoint.base import BaseCheckpointSaver
 from langgraph.config import get_stream_writer
@@ -35,6 +42,7 @@ from pydantic import ValidationError
 from opentelemetry import trace
 
 from .config import ModelProfile
+from .guards import APPROVED_NOTE, correction_prompt, fallback_reply, find_problems
 from .identity import Principal, as_principal
 from .ledger import Ledger, execution_key
 from .models import ModelGateway
@@ -52,7 +60,6 @@ from .tools import (
 
 REJECTED_RESULT = error_result("未执行：审批人拒绝了这个操作，没有对系统做任何修改。告诉用户操作未执行，不要再次尝试。")
 CANCELLED_RESULT = error_result("未执行：用户发了新消息，没有批准这个操作，没有对系统做任何修改。")
-APPROVED_NOTE = "【已由 {by} 批准并执行成功】"
 
 # Added to agents with write tools. Without it, models told that writes need
 # approval report finished writes as still awaiting approval, and rejected ones
@@ -90,6 +97,10 @@ class AgentState(TypedDict):
     decisions: dict[str, dict[str, Any]]
     # Principal.to_dict() of the user who sent the latest message
     principal: dict[str, Any]
+    # Output guard: a correction shown to the model on its next call only (not
+    # kept in the conversation), and how many corrections this turn has used.
+    guard_feedback: str
+    guard_attempts: int
 
 
 def _rounds_since_user(messages: list[AnyMessage]) -> int:
@@ -103,6 +114,10 @@ def _rounds_since_user(messages: list[AnyMessage]) -> int:
 
 
 class AgentRuntime:
+    # A reply that fails the output guard is sent back to the model this many
+    # times before it is replaced with a statement of what was actually done.
+    MAX_GUARD_CORRECTIONS = 1
+
     def __init__(
         self,
         spec: AgentSpec,
@@ -127,6 +142,7 @@ class AgentRuntime:
             self.profile = gateway.check(spec.model_profile, spec.data_class)
             llm = gateway.chat_model(spec.model_profile, spec.data_class)
         self.model_name = self.profile.model if self.profile else getattr(llm, "model_name", "") or type(llm).__name__
+        self.guarded = bool(spec.reference_patterns) or any(t.claim_patterns for t in self.tools)
         self.llm = llm.bind_tools(self.tools.schemas()) if spec.tools else llm
         self.defense = spec.injection_defense
         safety = [SAFETY_PROMPT] if self.defense and any(t.untrusted_output for t in self.tools) else []
@@ -150,23 +166,31 @@ class AgentRuntime:
             graph.add_edge("prefetch", "approve")
         else:
             graph.add_edge(START, "model")
-        graph.add_conditional_edges("model", self._after_model, ["approve", END])
+        if self.guarded:
+            graph.add_node("guard", self._guard_node)
+            graph.add_conditional_edges("model", self._after_model, ["approve", "guard"])
+            graph.add_conditional_edges("guard", self._after_guard, ["model", END])
+        else:
+            graph.add_conditional_edges("model", self._after_model, ["approve", END])
         graph.add_edge("approve", "tools")
         graph.add_conditional_edges("tools", self._after_tools, ["model", END])
         return graph
 
     def _model_node(self, state: AgentState) -> dict:
+        prompt = [SystemMessage(self.system_prompt), *state["messages"]]
+        if feedback := state.get("guard_feedback"):
+            prompt.append(SystemMessage(feedback))
         with tracer.start_as_current_span(f"chat {self.model_name}", context=_run_context()) as span:
             span.set_attributes({"gen_ai.operation.name": "chat", "gen_ai.request.model": self.model_name})
             started = time.perf_counter()
-            reply = self.llm.invoke([SystemMessage(self.system_prompt), *state["messages"]])
+            reply = self.llm.invoke(prompt)
             usage = getattr(reply, "usage_metadata", None) or {}
             input_tokens, output_tokens = usage.get("input_tokens", 0), usage.get("output_tokens", 0)
             span.set_attributes({"gen_ai.usage.input_tokens": input_tokens,
                                  "gen_ai.usage.output_tokens": output_tokens})
         if stats := current_run.get():
             stats.record_llm(time.perf_counter() - started, input_tokens, output_tokens)
-        return {"messages": [reply], "decisions": {}}
+        return {"messages": [reply], "decisions": {}, "guard_feedback": ""}
 
     def _prefetch_node(self, state: AgentState) -> dict:
         """A tool call on the model's behalf, recorded like one, so the transcript stays a normal one."""
@@ -176,7 +200,32 @@ class AgentRuntime:
 
     def _after_model(self, state: AgentState) -> str:
         last = state["messages"][-1]
-        return "approve" if isinstance(last, AIMessage) and last.tool_calls else END
+        if isinstance(last, AIMessage) and last.tool_calls:
+            return "approve"
+        return "guard" if self.guarded else END
+
+    def _guard_node(self, state: AgentState, config: RunnableConfig) -> dict:
+        reply = state["messages"][-1]
+        problems = find_problems(str(reply.content), state["messages"], self.tools, self.spec.reference_patterns)
+        if not problems:
+            return {}
+        thread_id = config["configurable"]["thread_id"]
+        user = state["principal"]["user_id"]
+        write = get_stream_writer()
+        attempts = state.get("guard_attempts", 0)
+        if stats := current_run.get():
+            stats.guard_interventions += 1
+        if attempts < self.MAX_GUARD_CORRECTIONS:
+            write({"type": "output_retracted", "problems": problems})
+            self.ledger.audit(thread_id, user, "output_corrected", problems=problems)
+            return {"messages": [RemoveMessage(id=reply.id)], "guard_feedback": correction_prompt(problems),
+                    "guard_attempts": attempts + 1}
+        write({"type": "output_retracted", "problems": problems})
+        self.ledger.audit(thread_id, user, "output_blocked", problems=problems, reply=str(reply.content))
+        return {"messages": [AIMessage(fallback_reply(state["messages"]), id=reply.id)]}
+
+    def _after_guard(self, state: AgentState) -> str:
+        return "model" if state.get("guard_feedback") else END
 
     def _approve_node(self, state: AgentState) -> dict:
         tainted_by = untrusted_sources(state["messages"], self.tools) if self.defense else []
@@ -324,7 +373,8 @@ class AgentRuntime:
         principal = as_principal(actor)
         self._cancel_pending(thread_id)
         self.ledger.audit(thread_id, principal.user_id, "message", chars=len(message))
-        return self._stream(thread_id, {"messages": [HumanMessage(message)], "principal": principal.to_dict()},
+        return self._stream(thread_id, {"messages": [HumanMessage(message)], "principal": principal.to_dict(),
+                                        "guard_feedback": "", "guard_attempts": 0},
                             self._new_stats(thread_id, principal.user_id, "message"))
 
     def resume(self, thread_id: str, approval_id: str, approved: bool, actor: Principal | str) -> Iterator[dict]:
@@ -416,7 +466,8 @@ class AgentRuntime:
                 stats.cost = (stats.input_tokens * self.profile.input_price
                               + stats.output_tokens * self.profile.output_price) / 1e6
             span.set_attributes({"run.outcome": stats.outcome, "gen_ai.usage.input_tokens": stats.input_tokens,
-                                 "gen_ai.usage.output_tokens": stats.output_tokens, "run.cost": stats.cost})
+                                 "gen_ai.usage.output_tokens": stats.output_tokens, "run.cost": stats.cost,
+                                 "run.guard_interventions": stats.guard_interventions})
             span.end()
             if self.runs is not None:
                 self.runs.save(stats)
