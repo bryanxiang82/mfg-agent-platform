@@ -66,7 +66,7 @@ class RunStats:
     version: str
     thread_id: str
     user: str
-    kind: Literal["message", "resume"]
+    kind: Literal["message", "resume", "start", "continue"]
     model: str = ""
     run_id: str = field(default_factory=lambda: uuid.uuid4().hex)
     started: float = field(default_factory=time.time)
@@ -95,6 +95,14 @@ class RunStats:
 
 
 current_run: contextvars.ContextVar[RunStats | None] = contextvars.ContextVar("current_run", default=None)
+# The run's span, the parent of model, tool and step spans. Passed explicitly
+# rather than made current, because a run is a generator that yields to its caller.
+run_span: contextvars.ContextVar[trace.Span | None] = contextvars.ContextVar("run_span", default=None)
+
+
+def run_context():
+    span = run_span.get()
+    return trace.set_span_in_context(span) if span is not None else None
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS runs (

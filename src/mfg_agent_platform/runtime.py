@@ -15,9 +15,6 @@ so history and paused approvals survive a restart.
 
 from __future__ import annotations
 
-import concurrent.futures
-import contextvars
-import json
 import time
 import uuid
 from typing import Annotated, Any, Iterator, TypedDict
@@ -37,26 +34,18 @@ from langgraph.config import get_stream_writer
 from langgraph.graph import END, START, StateGraph
 from langgraph.graph.message import add_messages
 from langgraph.types import Command, interrupt
-from pydantic import ValidationError
-
 from opentelemetry import trace
 
 from .config import ModelProfile
+from .executor import ToolExecutor, failed as tool_failed
 from .guards import APPROVED_NOTE, correction_prompt, fallback_reply, find_problems
 from .identity import Principal, as_principal
-from .ledger import Ledger, execution_key
+from .ledger import Ledger
 from .models import ModelGateway
-from .telemetry import RunStats, RunStore, ToolCallStat, current_run, tracer
 from .safety import SAFETY_PROMPT, approval_reason, untrusted_sources, wrap_untrusted
 from .spec import AgentSpec
-from .tools import (
-    IDEMPOTENCY_PARAM,
-    PRINCIPAL_PARAM,
-    ToolDef,
-    ToolRegistry,
-    error_result,
-    format_validation_error,
-)
+from .telemetry import RunStats, RunStore, ToolCallStat, current_run, run_context, run_span, tracer
+from .tools import ToolRegistry, error_result
 
 REJECTED_RESULT = error_result("未执行：审批人拒绝了这个操作，没有对系统做任何修改。告诉用户操作未执行，不要再次尝试。")
 CANCELLED_RESULT = error_result("未执行：用户发了新消息，没有批准这个操作，没有对系统做任何修改。")
@@ -74,20 +63,6 @@ APPROVAL_PROMPT = (
 
 
 class ApprovalError(ValueError):
-    pass
-
-
-# The run's span, used as the parent of model and tool spans. Passed explicitly
-# rather than made current, because a run is a generator that yields to its caller.
-_run_span: contextvars.ContextVar[trace.Span | None] = contextvars.ContextVar("run_span", default=None)
-
-
-def _run_context():
-    span = _run_span.get()
-    return trace.set_span_in_context(span) if span is not None else None
-
-
-class ToolTimeout(Exception):
     pass
 
 
@@ -135,7 +110,6 @@ class AgentRuntime:
         self.tools = ToolRegistry(spec.tools)
         self.ledger = ledger
         self.runs = runs
-        self.retry_backoff_s = retry_backoff_s
         self.profile: ModelProfile | None = None
         if llm is None:
             gateway = gateway or ModelGateway()
@@ -148,7 +122,7 @@ class AgentRuntime:
         safety = [SAFETY_PROMPT] if self.defense and any(t.untrusted_output for t in self.tools) else []
         approval = [APPROVAL_PROMPT] if any(t.side_effect == "write" for t in self.tools) else []
         self.system_prompt = "\n\n".join([spec.system_prompt, *self.tools.guidance(), *approval, *safety])
-        self._pool = concurrent.futures.ThreadPoolExecutor(max_workers=8, thread_name_prefix="tool")
+        self.executor = ToolExecutor(self.tools, ledger, retry_backoff_s)
         self.graph = self._build_graph().compile(checkpointer=checkpointer)
 
     # ---- graph ------------------------------------------------------------
@@ -180,7 +154,7 @@ class AgentRuntime:
         prompt = [SystemMessage(self.system_prompt), *state["messages"]]
         if feedback := state.get("guard_feedback"):
             prompt.append(SystemMessage(feedback))
-        with tracer.start_as_current_span(f"chat {self.model_name}", context=_run_context()) as span:
+        with tracer.start_as_current_span(f"chat {self.model_name}", context=run_context()) as span:
             span.set_attributes({"gen_ai.operation.name": "chat", "gen_ai.request.model": self.model_name})
             started = time.perf_counter()
             reply = self.llm.invoke(prompt)
@@ -252,13 +226,13 @@ class AgentRuntime:
             write({"type": "tool", "name": call["name"], "args": call["args"]})
             actor = decision["by"] if decision else principal.user_id
             tool_def = self.tools.get(call["name"])
-            with tracer.start_as_current_span(f"execute_tool {call['name']}", context=_run_context()) as span:
+            with tracer.start_as_current_span(f"execute_tool {call['name']}", context=run_context()) as span:
                 span.set_attributes({"gen_ai.operation.name": "execute_tool", "gen_ai.tool.name": call["name"],
                                      "gen_ai.tool.call.id": call["id"],
                                      "tool.side_effect": tool_def.side_effect if tool_def else "unknown"})
                 started = time.perf_counter()
                 result = self._execute(call, thread_id, actor, principal)
-                failed = result.startswith('{"error"')
+                failed = tool_failed(result)
                 span.set_attribute("tool.status", "error" if failed else "ok")
                 if failed:
                     span.set_status(trace.StatusCode.ERROR)
@@ -286,85 +260,7 @@ class AgentRuntime:
     # ---- tool execution ---------------------------------------------------
 
     def _execute(self, call: dict, thread_id: str, actor: str, principal: Principal | None = None) -> str:
-        tool_def = self.tools.get(call["name"])
-        if tool_def is None:
-            return error_result(f"unknown tool: {call['name']}")
-        try:
-            args = tool_def.validate(call["args"])
-        except ValidationError as exc:
-            return format_validation_error(exc)
-        principal = principal or Principal(actor)
-        if tool_def.side_effect == "read":
-            return self._call_with_retries(tool_def, self._with_principal(tool_def, args, principal))
-        return self._execute_write(tool_def, args, call["id"], thread_id, actor, principal)
-
-    @staticmethod
-    def _with_principal(tool_def: ToolDef, args: dict, principal: Principal) -> dict:
-        return {**args, PRINCIPAL_PARAM: principal} if tool_def.accepts_principal else args
-
-    def _execute_write(self, tool_def: ToolDef, args: dict, call_id: str, thread_id: str, actor: str,
-                       principal: Principal) -> str:
-        key = execution_key(thread_id, call_id)
-        previous = self.ledger.get(key)
-        if previous and previous.status in ("succeeded", "failed", "unknown"):
-            return previous.result or ""
-        if previous and not tool_def.idempotent:
-            result = error_result(
-                "outcome unknown: the previous attempt was interrupted; "
-                "a person must check the target system before trying again",
-                tool=tool_def.name,
-            )
-            self.ledger.finish(key, "unknown", result)
-            self.ledger.audit(thread_id, actor, "write_unknown", tool=tool_def.name, key=key, args=args)
-            return result
-
-        if tool_def.accepts_idempotency_key:
-            args = {**args, IDEMPOTENCY_PARAM: key}
-        self.ledger.start(key, thread_id, call_id, tool_def.name, args, actor)
-        try:
-            result = self._call_with_retries(tool_def, self._with_principal(tool_def, args, principal),
-                                             raise_errors=True)
-        except ToolTimeout:
-            # A timed-out call may still complete in the background.
-            result = error_result(
-                f"{tool_def.name} timed out after {tool_def.timeout_s} s; outcome unknown, "
-                "do not retry until a person has checked the target system",
-            )
-            self.ledger.finish(key, "unknown", result)
-            self.ledger.audit(thread_id, actor, "write_unknown", tool=tool_def.name, key=key, args=args)
-            return result
-        except Exception as exc:
-            result = error_result(str(exc), tool=tool_def.name)
-            self.ledger.finish(key, "failed", result)
-            self.ledger.audit(thread_id, actor, "write_failed", tool=tool_def.name, key=key, args=args)
-            return result
-        self.ledger.finish(key, "succeeded", result)
-        self.ledger.audit(thread_id, actor, "write_succeeded", tool=tool_def.name, key=key, args=args)
-        return result
-
-    def _call_with_retries(self, tool_def: ToolDef, args: dict, raise_errors: bool = False) -> str:
-        attempts = 1 + (tool_def.retries if tool_def.retryable else 0)
-        for attempt in range(attempts):
-            try:
-                return self._call_once(tool_def, args)
-            except Exception as exc:
-                if attempt + 1 < attempts:
-                    time.sleep(self.retry_backoff_s * 2 ** attempt)
-                    continue
-                if raise_errors:
-                    raise
-                if isinstance(exc, ToolTimeout):
-                    return error_result(f"{tool_def.name} timed out after {tool_def.timeout_s} s")
-                return error_result(str(exc), tool=tool_def.name)
-        raise AssertionError("unreachable")
-
-    def _call_once(self, tool_def: ToolDef, args: dict) -> str:
-        future = self._pool.submit(tool_def.func, **args)
-        try:
-            result = future.result(timeout=tool_def.timeout_s)
-        except concurrent.futures.TimeoutError:
-            raise ToolTimeout(tool_def.name) from None
-        return result if isinstance(result, str) else json.dumps(result, ensure_ascii=False, default=str)
+        return self.executor.execute(call, thread_id, actor, principal)
 
     # ---- public API -------------------------------------------------------
 
@@ -430,7 +326,7 @@ class AgentRuntime:
             "enduser.id": stats.user, "run.kind": stats.kind,
         })
         stats_token = current_run.set(stats)
-        span_token = _run_span.set(span)
+        span_token = run_span.set(span)
         started = time.perf_counter()
         try:
             for mode, data in self.graph.stream(graph_input, config, stream_mode=["messages", "custom"]):
@@ -458,7 +354,7 @@ class AgentRuntime:
         finally:
             try:
                 current_run.reset(stats_token)
-                _run_span.reset(span_token)
+                run_span.reset(span_token)
             except ValueError:  # the generator was closed from another context
                 pass
             stats.seconds = time.perf_counter() - started

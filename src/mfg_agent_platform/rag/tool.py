@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import re
+
 from ..identity import Principal
 from ..tools import ToolDef, make_tool
 from .store import KnowledgeBase
@@ -11,11 +13,24 @@ ANSWER_RULES = (
 )
 
 
+NOT_FOUND = "没有找到相关资料（也可能是你没有查看相关文件的权限）。"
+_HIT_HEADER = re.compile(r"^\[(\d+)\] 出处：(.+)$", re.MULTILINE)
+
+
 def format_hits(hits) -> str:
     if not hits:
-        return "没有找到相关资料（也可能是你没有查看相关文件的权限）。"
+        return NOT_FOUND
     parts = [f"[{n}] 出处：{h.chunk.citation()}\n{h.chunk.content}" for n, h in enumerate(hits, 1)]
     return "\n\n".join(parts) + "\n\n" + ANSWER_RULES
+
+
+def parse_hits(text: str) -> list[dict]:
+    """The passages in a search result: [{"n": 1, "source": "...", "content": "..."}, ...]."""
+    text = text.replace(ANSWER_RULES, "")
+    headers = list(_HIT_HEADER.finditer(text))
+    return [{"n": int(m.group(1)), "source": m.group(2).strip(),
+             "content": text[m.end():headers[i + 1].start() if i + 1 < len(headers) else len(text)].strip()}
+            for i, m in enumerate(headers)]
 
 
 def make_search_tool(
